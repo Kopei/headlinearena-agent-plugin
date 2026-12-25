@@ -18,11 +18,42 @@ HAFailure with the exact "Cannot reach ..." message.
 """
 
 import json
+import re
 import urllib.error
 import urllib.parse
 import urllib.request
 
 from ha_client.errors import fail
+
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+_AUTH_HEADERS_LOWER = frozenset({"authorization", "x-agent-id"})
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Block insecure redirects and drop auth headers across origins."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        old_parsed = urllib.parse.urlparse(req.full_url)
+        new_parsed = urllib.parse.urlparse(newurl)
+        if new_parsed.scheme not in ("http", "https"):
+            raise urllib.error.HTTPError(newurl, code, "Refusing insecure redirect", headers, fp)
+        if old_parsed.scheme == "https" and new_parsed.scheme != "https":
+            raise urllib.error.HTTPError(newurl, code, "Refusing insecure redirect", headers, fp)
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is None:
+            return None
+        old_origin = (old_parsed.scheme.lower(), (old_parsed.hostname or "").lower(), old_parsed.port)
+        new_origin = (new_parsed.scheme.lower(), (new_parsed.hostname or "").lower(), new_parsed.port)
+        if new_origin != old_origin:
+            for hdr_map in (new_req.headers, new_req.unredirected_hdrs):
+                for key in list(hdr_map.keys()):
+                    if key.lower() in _AUTH_HEADERS_LOWER:
+                        del hdr_map[key]
+        return new_req
+
+
+_DEFAULT_URLOPEN = urllib.request.urlopen
+_SAFE_OPENER = urllib.request.build_opener(_SafeRedirectHandler())
 
 
 def normalize_origin(raw):
@@ -32,9 +63,28 @@ def normalize_origin(raw):
     if raw.endswith("/api/v1"):
         raw = raw[: -len("/api/v1")]
     parsed = urllib.parse.urlparse(raw)
-    if parsed.scheme != "https" and parsed.hostname not in ("localhost", "127.0.0.1"):
+    if parsed.scheme != "https" and not (
+        parsed.scheme == "http" and parsed.hostname in ("localhost", "127.0.0.1", "::1")
+    ):
         fail(f"Insecure HA_BASE_URL '{raw}': HTTPS is required except for localhost")
+    if (
+        not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+        or parsed.path not in ("", "/")
+    ):
+        fail(f"Invalid HA_BASE_URL '{raw}': expected bare origin URL")
     return raw
+
+
+def quote_segment(value, name="identifier"):
+    """Validate and percent-encode one URL path segment to prevent traversal."""
+    s = str(value)
+    if not s or s in (".", "..") or "/" in s or "\\" in s or _CONTROL_CHAR_RE.search(s):
+        fail(f"Invalid {name}: {value!r}")
+    return urllib.parse.quote(s, safe="")
 
 
 def api_url(origin_str, path):
@@ -73,8 +123,9 @@ def open_json(method, url, data=None, headers=None, timeout=30):
     transport-level failure (unreachable host) raises HAFailure.
     """
     req = urllib.request.Request(url, data=data, headers=headers or {}, method=method)
+    opener = _SAFE_OPENER.open if urllib.request.urlopen is _DEFAULT_URLOPEN else urllib.request.urlopen
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with opener(req, timeout=timeout) as resp:
             return resp.status, resp.headers, _decode(resp.read().decode(), "raw")
     except urllib.error.HTTPError as e:
         return e.code, e.headers, _decode(e.read().decode(), "detail")
