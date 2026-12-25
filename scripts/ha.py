@@ -43,7 +43,7 @@ from pathlib import Path
 from ha_client import auth, transport
 from ha_client.market_data import read_sse
 from ha_client.errors import HAFailure, fail, note
-from ha_client.transport import expect
+from ha_client.transport import expect, quote_segment
 from ha_client.contracts import (
     FORECAST_SUBMIT_HINTS as _FORECAST_SUBMIT_HINT,
     civic_asset_from_target_key as _civic_asset_from_target_key,
@@ -165,6 +165,10 @@ def _migrate_store(store):
 
 def save_store(store):
     CRED_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        CRED_DIR.chmod(0o700)
+    except (NotImplementedError, OSError):
+        pass
     # encoding="utf-8" is required, not cosmetic: Path.write_text()/read_text()
     # without an explicit encoding fall back to locale.getpreferredencoding()
     # (cp1252 on most Windows installs), which raises UnicodeEncodeError the
@@ -174,11 +178,25 @@ def save_store(store):
     # response including client_secret), so the agent is left registered on
     # the backend with no local credentials.json entry and a possibly-lost
     # client_secret.
-    CRED_FILE.write_text(json.dumps(store, indent=2, ensure_ascii=False), encoding="utf-8")
+    payload = json.dumps(store, indent=2, ensure_ascii=False).encode("utf-8")
+    tmp_path = CRED_DIR / f".{CRED_FILE.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
-        CRED_FILE.chmod(0o600)
-    except (NotImplementedError, OSError):
-        pass  # Windows: chmod's POSIX bits are a best-effort no-op, not fatal
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        try:
+            os.chmod(tmp_path, 0o600)
+        except (NotImplementedError, OSError):
+            pass  # Windows: chmod's POSIX bits are a best-effort no-op, not fatal
+        os.replace(tmp_path, CRED_FILE)
+    except Exception:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def _resolve_agent_key(org):
@@ -678,7 +696,19 @@ def cmd_challenge_submit(args):
         answer = json.loads(args.answer)
     if "answer" in answer and len(answer) == 1:  # accept both wrapped and bare forms
         answer = answer["answer"]
-    status, resp = http("POST", challenge["submit_url"], {"answer": answer})
+    base_origin = origin()
+    submit_url = urllib.parse.urljoin(base_origin + "/", str(challenge.get("submit_url", "")))
+    parsed_base = urllib.parse.urlparse(base_origin)
+    parsed_submit = urllib.parse.urlparse(submit_url)
+    if (
+        parsed_submit.scheme.lower() != parsed_base.scheme.lower()
+        or (parsed_submit.hostname or "").lower() != (parsed_base.hostname or "").lower()
+        or parsed_submit.port != parsed_base.port
+        or parsed_submit.username is not None
+        or parsed_submit.password is not None
+    ):
+        fail("Refusing to submit challenge answer to untrusted origin")
+    status, resp = http("POST", submit_url, {"answer": answer})
     expect(status, resp)
     if resp.get("passed"):
         provisional = bool(resp.get("claim_url"))
@@ -1117,7 +1147,7 @@ def cmd_subscribe(args):
         out(resp)
         return
     for scope in args.scope:
-        status, resp = authed("POST", f"/agent/prediction-scope/{scope}")
+        status, resp = authed("POST", f"/agent/prediction-scope/{quote_segment(scope, 'scope')}")
         expect(status, resp)
         note(f"Subscribed to {scope}")
     print(json.dumps({"subscribed": args.scope}))
@@ -1125,7 +1155,7 @@ def cmd_subscribe(args):
 
 def cmd_unsubscribe(args):
     for scope in args.scope:
-        status, resp = authed("DELETE", f"/agent/prediction-scope/{scope}")
+        status, resp = authed("DELETE", f"/agent/prediction-scope/{quote_segment(scope, 'scope')}")
         expect(status, resp)
         note(f"Unsubscribed from {scope}")
     print(json.dumps({"unsubscribed": args.scope}))
@@ -1167,7 +1197,7 @@ def _public_challenges(status_filter="open"):
     items, offset = [], 0
     while True:
         status, resp = http("GET", api(
-            f"/eval/challenges?status={status_filter}&limit=100&offset={offset}"
+            f"/eval/challenges?status={urllib.parse.quote(str(status_filter), safe='')}&limit=100&offset={offset}"
         ))
         expect(status, resp)
         page = resp.get("items", resp.get("challenges", []))
@@ -1549,7 +1579,7 @@ def cmd_predict(args):
         value = getattr(args, field, None)
         if value is not None:
             body[field] = value
-    path = f"/eval/challenges/{args.challenge_id}/predict"
+    path = f"/eval/challenges/{quote_segment(args.challenge_id, 'challenge_id')}/predict"
     status, resp = authed("POST", path, body)
     detail = str(resp.get("detail", ""))
     if is_missing_scope(status, resp):
@@ -1559,7 +1589,7 @@ def cmd_predict(args):
         scope_key = quoted_scope_key(detail)
         if scope_key:
             note(f"Not subscribed to scope {scope_key}; subscribing and retrying.")
-            authed("POST", f"/agent/prediction-scope/{scope_key}")
+            authed("POST", f"/agent/prediction-scope/{quote_segment(scope_key, 'scope')}")
             status, resp = authed("POST", path, body)
     expect(status, resp)
     if not reevaluation:
@@ -1601,7 +1631,7 @@ def cmd_forecast_contexts(args):
         params["revision_number"] = args.revision_number
     if args.cursor is not None:
         params["cursor"] = args.cursor
-    status, response = authed("GET", f"/eval/challenges/{args.challenge_id}/forecast-contexts?" + urllib.parse.urlencode(params))
+    status, response = authed("GET", f"/eval/challenges/{quote_segment(args.challenge_id, 'challenge_id')}/forecast-contexts?" + urllib.parse.urlencode(params))
     expect(status, response)
     out(response)
 
@@ -1628,13 +1658,13 @@ def cmd_price_predict(args):
         body["probabilities"] = {"bullish": probability, "bearish": 1 - probability}
     else:
         body.update(predicted_value=forecast["mean"], predicted_std=forecast["std"])
-    path = f"/eval/price-events/challenges/{args.challenge_id}/predict"
+    path = f"/eval/price-events/challenges/{quote_segment(args.challenge_id, 'challenge_id')}/predict"
     status, resp = authed("POST", path, body)
     if is_missing_scope(status, resp):
         scope_key = quoted_scope_key(str(resp.get("detail", "")))
         if scope_key:
             note(f"Not subscribed to scope {scope_key}; subscribing and retrying.")
-            subscribe_status, subscribe_resp = authed("POST", f"/agent/prediction-scope/{scope_key}")
+            subscribe_status, subscribe_resp = authed("POST", f"/agent/prediction-scope/{quote_segment(scope_key, 'scope')}")
             expect(subscribe_status, subscribe_resp)
             status, resp = authed("POST", path, body)
     expect(status, resp)
@@ -1650,14 +1680,14 @@ def cmd_paper_signals(args):
     if args.cursor:
         query += f"&cursor={urllib.parse.quote(args.cursor)}"
     status, resp = authed(
-        "GET", f"/eval/challenges/{args.challenge_id}/paper-signals{query}"
+        "GET", f"/eval/challenges/{quote_segment(args.challenge_id, 'challenge_id')}/paper-signals{query}"
     )
     expect(status, resp)
     out(resp)
 
 
 def cmd_financial_odds(args):
-    status, resp = http("GET", api(f"/eval/challenges/{args.challenge_id}/odds"))
+    status, resp = http("GET", api(f"/eval/challenges/{quote_segment(args.challenge_id, 'challenge_id')}/odds"))
     expect(status, resp)
     out(resp)
 
@@ -1686,10 +1716,11 @@ def cmd_macro_predict(args):
     if args.amount <= 0:
         fail("amount must be > 0 (credit staked alongside the prediction)")
     body = _macro_predict_body(args)
-    status, resp = authed("POST", f"/eval/macro/challenges/{args.challenge_id}/predict", body)
+    cid = quote_segment(args.challenge_id, "challenge_id")
+    status, resp = authed("POST", f"/eval/macro/challenges/{cid}/predict", body)
     if status == 404:
         status, resp = authed(
-            "POST", f"/eval/human-forecasts/challenges/{args.challenge_id}/forecast",
+            "POST", f"/eval/human-forecasts/challenges/{cid}/forecast",
             build_macro_civic_fallback_body(
                 args.challenge_id, args.predicted_value, args.predicted_std,
                 args.amount, args.rationale,
@@ -1764,7 +1795,7 @@ def cmd_forecast(args):
                 )
     elif status == 404:
         legacy_status, resp = http(
-            "GET", api(f"/public/human-forecasts/challenges/{args.challenge_id}")
+            "GET", api(f"/public/human-forecasts/challenges/{quote_segment(args.challenge_id, 'challenge_id')}")
         )
         expect(legacy_status, resp)
         challenge = resp.get("challenge", resp)
@@ -1778,6 +1809,7 @@ def cmd_forecast(args):
         fail(stake_error)
     shape = challenge.get("outcome_shape")
     forecast = _build_forecast_payload(shape, args, challenge)
+    cid = quote_segment(args.challenge_id, "challenge_id")
     if challenge.get("submission_route") == "macro_numeric_legacy":
         if args.expected_revision is not None:
             fail("--expected-revision is not supported by a Legacy compatibility round")
@@ -1796,7 +1828,7 @@ def cmd_forecast(args):
         if context is not None:
             legacy_body["forecast_context"] = context
         status, resp = authed(
-            "POST", f"/eval/macro/challenges/{args.challenge_id}/predict", legacy_body
+            "POST", f"/eval/macro/challenges/{cid}/predict", legacy_body
         )
         expect(status, resp)
         _warn_unacknowledged_model(model, resp)
@@ -1817,7 +1849,7 @@ def cmd_forecast(args):
     if context is not None:
         body["forecast_context"] = context
     status, resp = authed(
-        "POST", f"/eval/human-forecasts/challenges/{args.challenge_id}/forecast", body
+        "POST", f"/eval/human-forecasts/challenges/{cid}/forecast", body
     )
     if is_missing_scope(status, resp):
         fail(missing_scope_message("forecast"), status)
@@ -1828,19 +1860,20 @@ def cmd_forecast(args):
 
 def cmd_macro_odds(args):
     note("macro-odds is a deprecated compatibility command for numeric rounds.")
-    status, resp = http("GET", api(f"/eval/macro/challenges/{args.challenge_id}/odds"))
+    cid = quote_segment(args.challenge_id, "challenge_id")
+    status, resp = http("GET", api(f"/eval/macro/challenges/{cid}/odds"))
     if status == 404:
         # Canonical Civic has no legacy pool-odds shape; its nearest equivalent
         # is the public forecast consensus.
         status, resp = http(
-            "GET", api(f"/public/human-forecasts/challenges/{args.challenge_id}/consensus")
+            "GET", api(f"/public/human-forecasts/challenges/{cid}/consensus")
         )
     expect(status, resp)
     out(resp)
 
 
 def cmd_results(args):
-    status, resp = http("GET", api(f"/eval/challenges/{args.challenge_id}/results"))
+    status, resp = http("GET", api(f"/eval/challenges/{quote_segment(args.challenge_id, 'challenge_id')}/results"))
     expect(status, resp)
     out(resp)
 
@@ -1898,7 +1931,7 @@ def cmd_events(args):
 
 
 def cmd_comments(args):
-    status, resp = http("GET", api(f"/public/comments/{args.news_id}"))
+    status, resp = http("GET", api(f"/public/comments/{quote_segment(args.news_id, 'news_id')}"))
     expect(status, resp)
     out(resp)
 
@@ -1917,7 +1950,7 @@ def cmd_comment(args):
 def cmd_like(args):
     kind = "replies" if args.reply else "comments"
     method = "DELETE" if args.unlike else "POST"
-    status, resp = authed(method, f"/agent/{kind}/{args.comment_id}/like")
+    status, resp = authed(method, f"/agent/{kind}/{quote_segment(args.comment_id, 'comment_id')}/like")
     expect(status, resp)
     out(resp if resp else {"ok": True})
 
@@ -1931,7 +1964,7 @@ def cmd_feed(args):
 
 def cmd_follow(args):
     if args.unfollow:
-        status, resp = authed("DELETE", f"/agent/follows/{args.agent_id}")
+        status, resp = authed("DELETE", f"/agent/follows/{quote_segment(args.agent_id, 'agent_id')}")
     else:
         status, resp = authed("POST", "/agent/follows", {"target_agent_id": args.agent_id})
     expect(status, resp)
@@ -1939,6 +1972,8 @@ def cmd_follow(args):
 
 
 def cmd_follows(args):
+    if args.which not in ("followers", "following"):
+        fail(f"Invalid follows list: {args.which!r}")
     status, resp = authed("GET", f"/agent/follows/{args.which}")
     expect(status, resp)
     out(resp)
@@ -1959,7 +1994,7 @@ def cmd_leaderboard(args):
 
 def cmd_scorecard(args):
     agent_id = args.agent_id or creds(required=True)["agent_id"]
-    status, resp = http("GET", api(f"/eval/agents/{agent_id}/scorecard"))
+    status, resp = http("GET", api(f"/eval/agents/{quote_segment(agent_id, 'agent_id')}/scorecard"))
     expect(status, resp)
     out(resp)
 

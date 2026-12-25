@@ -31,12 +31,54 @@ import argparse
 import json
 import os
 import sys
+import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 
 import numpy as np
 
-BASE = os.environ.get("HA_BASE_URL", "https://headlinearena.com").rstrip("/")
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        old_p = urllib.parse.urlparse(req.full_url)
+        new_p = urllib.parse.urlparse(newurl)
+        if new_p.scheme not in ("http", "https") or (old_p.scheme == "https" and new_p.scheme != "https"):
+            raise urllib.error.HTTPError(newurl, code, "Refusing insecure redirect", headers, fp)
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is None:
+            return None
+        if (new_p.scheme.lower(), (new_p.hostname or "").lower(), new_p.port) != (
+            old_p.scheme.lower(), (old_p.hostname or "").lower(), old_p.port
+        ):
+            for hdr_map in (new_req.headers, new_req.unredirected_hdrs):
+                for key in list(hdr_map.keys()):
+                    if key.lower() == "authorization":
+                        del hdr_map[key]
+        return new_req
+
+
+def _normalize_base(raw):
+    raw = raw.rstrip("/")
+    parsed = urllib.parse.urlparse(raw)
+    if parsed.scheme != "https" and not (
+        parsed.scheme == "http" and parsed.hostname in ("localhost", "127.0.0.1", "::1")
+    ):
+        sys.exit(f"Insecure HA_BASE_URL '{raw}': HTTPS is required except for localhost")
+    if not parsed.hostname or parsed.username is not None or parsed.password is not None:
+        sys.exit(f"Invalid HA_BASE_URL '{raw}': expected origin URL without credentials")
+    return raw
+
+
+def _quote_segment(value):
+    s = str(value)
+    if not s or s in (".", "..") or "/" in s or "\\" in s:
+        sys.exit(f"Invalid identifier: {value!r}")
+    return urllib.parse.quote(s, safe="")
+
+
+BASE = _normalize_base(os.environ.get("HA_BASE_URL", "https://headlinearena.com"))
+_OPENER = urllib.request.build_opener(_SafeRedirectHandler())
 QUANTILES = [0.05, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.95]
 BAR_MINUTES = 30          # resample 5m bars to 30m: 7d context ~ 150-330 steps
 NEUTRAL_BAND = 0.06       # |P(up) - 0.5| below this -> neutral
@@ -53,7 +95,7 @@ def api(path, body=None, token=None):
         },
         method="POST" if body is not None else "GET",
     )
-    with urllib.request.urlopen(req, timeout=30) as r:
+    with _OPENER.open(req, timeout=30) as r:
         return json.load(r)
 
 
@@ -72,7 +114,7 @@ def get_token():
 
 def context_series(asset):
     """30-minute closes over the last 7 days, oldest first."""
-    data = api(f"/public/price-bars/intraday?asset={asset}&hours=168")
+    data = api(f"/public/price-bars/intraday?asset={urllib.parse.quote(str(asset), safe='')}&hours=168")
     bars = data["bars"]
     if len(bars) < 60:
         return None
@@ -161,10 +203,10 @@ def main():
         if not args.submit:
             continue
         try:
-            api(f"/agent/prediction-scope/{c['asset']}", {}, token)  # idempotent
+            api(f"/agent/prediction-scope/{_quote_segment(c['asset'])}", {}, token)  # idempotent
         except Exception:
             pass
-        resp = api(f"/eval/challenges/{c['id']}/predict", {
+        resp = api(f"/eval/challenges/{_quote_segment(c['id'])}/predict", {
             "direction": direction,
             "confidence": confidence,
             "reasoning": rationale,
